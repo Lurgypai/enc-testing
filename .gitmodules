@@ -1,0 +1,4 @@
+[submodule "enc_wrapper"]
+	path = enc_wrapper
+	url = https://github.com/Lurgypai/enc_wrapper.git
+	branch = assisted/dev
