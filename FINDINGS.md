@@ -35,6 +35,24 @@ here. Raw results are archived separately and indexed in
   Supervisor re-ran a 3-writer, 2-verifier matrix, a tamper check, the
   compute mode, and the missing-key check.
 
+- **2026-12-17:** Pushed the first commit (`b9b66df`) to `main` at
+  <https://github.com/Lurgypai/enc-testing>. Created and pushed branch
+  `assisted/dev` from it for development, matching the `enc_wrapper`
+  submodule's branch name. Clone with `--recurse-submodules`.
+
+- **2026-12-17:** `scripts/setup.sh` now warns and builds missing crypto
+  libraries locally instead of exiting. Sources go in `.setup/source`
+  and installs in `.setup/install`, and it generates `.setup/env.sh`.
+  The local versions are libgpg-error 1.56, Libgcrypt 1.11.2, and Nettle
+  4.0, each with a pinned SHA-256. `--local-deps` forces the local path.
+  Supervisor check: a fresh tree with system `.pc` files hidden
+  (`PKG_CONFIG_LIBDIR` set to an empty directory) warned, built all
+  three in about 51 s, and passed 8/8 CTests. Without `env.sh` sourced,
+  `ldd` resolved the local libraries through RUNPATH. A Nettle
+  ChaCha20-Poly1305 write with 2 ranks verified with 3 ranks, sourcing
+  `env.sh` twice under `set -u` produced no duplicate `PATH` entries,
+  and the tarball hashes matched the pinned values.
+
 ## Environment and setup
 
 - **Local workstation (2026-12-16):** Debian, GCC 14.2.0, MPICH (Hydra
@@ -75,6 +93,25 @@ here. Raw results are archived separately and indexed in
   been checked yet.
 - `enc_bench` has not been built with the Cray `cc` wrapper yet, and
   whether FindMPI works with it is unverified.
+- **2026-12-17 review:** The module commands and dynamic-link setting
+  in [the Perlmutter profile](scripts/setup.sh#L45) are comments. The
+  profile relies on the caller's environment, and the checkout has no
+  Slurm smoke entry point. When using custom shared crypto libraries,
+  check loader resolution on the compute nodes. The local
+  `readelf -d` check showed that the benchmark has a RUNPATH for
+  `libenc_wrapper.so`, while the wrapper has no RUNPATH for its own
+  Libgcrypt and Nettle dependencies. `PKG_CONFIG_PATH` selects build
+  dependencies. A custom shared install may also need its library
+  directories in the job's runtime environment.
+- For the first smoke stage, use a fresh writable scratch directory
+  and a distinct output prefix per case. Build with the Cray MPI
+  environment and run the wrapper CTests. On one CPU node, cover serial
+  and multi-rank runs, both layouts, plaintext and enabled cipher
+  backends, compute-only mode, and separate readback. Generate a fresh
+  `EW_KEY` for each writer invocation and keep it in the job environment
+  through its matching readback. Confirm the timing TSV has a row for
+  every rank and trial, check file sizes and readback, and reconcile the
+  job and step exit codes with `sacct` before trying two nodes.
 
 ## `enc_wrapper` changes
 
@@ -104,7 +141,62 @@ Departures from the baseline in [AGENTS.md](AGENTS.md#benchmark-design-baseline)
 
 ## Compatibility and software issues
 
-_No entries yet._
+- **Local crypto library builds (2026-12-17):**
+  - Libgcrypt and libgpg-error are built as a pair. If either is
+    missing or too old, both are built, so a system Libgcrypt is never
+    mixed with a local libgpg-error.
+  - All local libraries share one prefix. If any library comes from
+    `.setup/install`, any others already installed there are also used
+    from it.
+  - A run that uses no local library deletes a stale `env.sh`, because
+    its `LD_LIBRARY_PATH` would override RUNPATH.
+  - Nettle 4.0 (`libnettle.so.9`) changes the AEAD digest signature from
+    3.x. `enc_nettle.c` already handles this with a
+    `NETTLE_VERSION_MAJOR >= 4` check. The local workstation's system
+    Nettle is 3.10.1, so local and system Nettle builds differ by a
+    major version.
+  - Nettle is built with `--disable-public-key`, so it needs no GMP.
+  - Building the libraries needs `m4` and `bzip2`, plus outbound HTTPS
+    to gnupg.org and ftp.gnu.org. On Perlmutter, run setup on a login
+    node, which has network access.
+  - The tarball signatures were checked with `gpgv` against keyrings
+    from the project sites. The key fingerprints were not checked
+    through a separate channel.
+  - Since this change, the wrapper's RUNPATH includes the local
+    library directory (`CMAKE_INSTALL_RPATH_USE_LINK_PATH`). This
+    addresses the earlier review note for local builds. Untested on
+    Perlmutter, where a CCE compiler may need `SETUP_DEPS_CC=gcc`.
+
+- **2026-12-17 local review:** A fresh build with
+  `SETUP_ROOT="$PWD/.setup/review" scripts/setup.sh --profile local --test --jobs 4`
+  passed 8/8 wrapper CTests at benchmark revision `b9b66df` and wrapper
+  revision `388a5be`. In this session MPI initialization failed with a
+  UCX shared-memory error. The documented
+  `UCX_TLS=self,sysv MPIR_CVAR_NOLOCAL=1` workaround enabled all 18 local
+  write/readback cases. The matrix used 1, 3, and 4 writer ranks, 2
+  verifier ranks, both layouts, plaintext and both AEAD suites, 2,051
+  payload bytes, 1,025-byte chunks, one warmup, two measured trials,
+  and `--sync`. It exercised a one-byte final chunk, an idle rank,
+  cross-backend readback, and TSV row and payload counts. AES compute
+  mode and wrong-key rejection also passed.
+- [Results output](bench/src/enc_bench.c#L275) can report success with a
+  missing or incomplete timing TSV. A one-rank compute case with
+  `--results /dev/full` exited zero because the result of `fflush` is
+  ignored and `fclose` does not recover that error. Setting `--results`
+  to the shared data filename also exited zero and left only the data file.
+- [Trial cleanup](bench/src/enc_bench.c#L301) ignores deletion failures
+  before opening an existing file for writes. In a scratch directory
+  without directory write permission but with a writable data file, a
+  1-byte run over a previous 257-byte run exited zero. Readback found
+  the old 385-byte file length where the new header implied 129 bytes.
+- The [trial count check](bench/src/enc_bench.c#L119) can overflow before
+  testing the limit. A plaintext compute run with
+  `--trials 18446744073709551615 --warmup 1` exited zero with no timing
+  rows. Code review also found unchecked size arithmetic in the
+  [writer buffers](bench/src/enc_bench.c#L206) and
+  [verifier buffers](bench/src/enc_verify.c#L181), including the
+  verifier's user-controlled batch size. Validate the arithmetic before
+  allocating buffers or converting file offsets.
 
 ## Insights
 

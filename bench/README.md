@@ -21,6 +21,43 @@ Binaries are installed to `.setup/<profile>/install/bin` with an rpath to
 into the binaries; they appear in every results file. While the repo has
 no commits, the bench revision is recorded as `none (no-commits)`.
 
+### Crypto libraries and `.setup/env.sh`
+
+`setup.sh` takes libgcrypt (>= 1.8), libgpg-error (>= 1.49 with
+libgcrypt 1.11.x), and Nettle from pkg-config. If one is missing or too
+old, it prints a warning and builds a pinned, SHA-256-verified release
+(libgpg-error 1.56, libgcrypt 1.11.2, Nettle 4.0 without GMP) into one
+local prefix shared by all profiles:
+
+| Path | Contents |
+| --- | --- |
+| `.setup/source/` | tarballs, extracted sources, dependency build dirs and logs |
+| `.setup/install/` | `bin`, `include`, `lib`, `lib/pkgconfig`, completion markers |
+| `.setup/env.sh` | written only when a local dependency is used |
+
+- libgcrypt and libgpg-error are built as a pair when either is unusable.
+  Nettle is built only if `ENC_WRAPPER_ENABLE_NETTLE` is not `OFF`.
+- A finished local build is reused. Its marker
+  (`.setup/install/share/enc-testing-deps/<pkg>.complete`) records the
+  version and hash, so a version bump rebuilds it.
+- `enc_wrapper` and the bench binaries get a RUNPATH to
+  `.setup/install/lib`, so they run without sourcing anything.
+  `build-info.txt` marks each library `[system]` or `[local]`.
+- `source .setup/env.sh` puts the prefix first on `PATH`,
+  `LD_LIBRARY_PATH`, `PKG_CONFIG_PATH`, and `CMAKE_PREFIX_PATH`, for other
+  tools that build against the local libraries. Sourcing it twice is
+  harmless. A setup run that needs no local library deletes `env.sh`,
+  because its `LD_LIBRARY_PATH` would override the system libraries the
+  build links against.
+
+```sh
+scripts/setup.sh --local-deps     # force local builds (or SETUP_LOCAL_DEPS=1)
+scripts/setup.sh --clean-deps     # delete .setup/{install,source,env.sh} first
+```
+
+`--clean` removes only `.setup/<profile>/build` and
+`.setup/<profile>/install`. See `scripts/setup.sh --help` for all options.
+
 ## `enc_bench`
 
 ```sh

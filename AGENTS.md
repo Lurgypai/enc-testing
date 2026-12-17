@@ -108,7 +108,14 @@ along the way. It does not hold raw benchmark results.
 
 ## Missing dependencies
 
-If a script or code change requires a library that is unavailable in
+`scripts/setup.sh` warns and builds a workspace-local copy of a missing
+library the benchmark needs (currently Libgcrypt, libgpg-error, and
+Nettle). Sources go in `.setup/source` and installs in `.setup/install`.
+The script generates a sourceable environment script that points to
+them. Pin the version and checksum of each local copy in the script.
+Adding a new library to that list follows the rule below.
+
+Otherwise, if a script or code change requires a library that is unavailable in
 the intended environment, report the library name, the required version
 or supported version range, and what needs it. If the project leaves the
 version unpinned, say so and identify the version you propose using.
