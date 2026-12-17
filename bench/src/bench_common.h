@@ -15,6 +15,7 @@
 #define EB_NONCE_SIZE 12u
 #define EB_FILE_RANK_SHARED UINT32_MAX
 #define EB_MAX_KEY_SIZE 64u
+#define EB_MAX_TAG_SIZE 64u
 
 typedef enum eb_suite {
     EB_SUITE_NONE = 0,
@@ -82,7 +83,27 @@ void eb_make_nonce(unsigned char nonce[EB_NONCE_SIZE], uint32_t trial, uint64_t 
 void eb_distribute(uint64_t n, uint64_t p, uint64_t r, uint64_t *first, uint64_t *count);
 
 uint64_t eb_num_chunks(uint64_t total, uint64_t chunk);
+/* Requires index < eb_num_chunks(total, chunk). */
 uint64_t eb_chunk_len(uint64_t total, uint64_t chunk, uint64_t index);
+
+/* Plaintext bytes in chunks [first, first + count). Requires
+ * first + count <= eb_num_chunks(total, chunk). No overflow is possible. */
+uint64_t eb_range_plain(uint64_t total, uint64_t chunk, uint64_t first, uint64_t count);
+
+/* Size of a file holding chunk records [first, first + count):
+ * EB_HEADER_SIZE + plaintext bytes + count * tag. Requires the same range
+ * precondition as eb_range_plain. Returns -1 if the size overflows or does
+ * not fit in a non-negative MPI_Offset, which also bounds every record
+ * offset inside the file. */
+int eb_file_size(uint64_t total, uint64_t chunk, uint64_t tag, uint64_t first, uint64_t count, uint64_t *out);
+
+/* Checked arithmetic: return -1 on overflow. */
+int eb_mul_u64(uint64_t a, uint64_t b, uint64_t *out);
+int eb_add_u64(uint64_t a, uint64_t b, uint64_t *out);
+/* Convert to size_t / MPI_Offset, dying with `what` in the message if the
+ * value does not fit. */
+size_t eb_to_size(uint64_t v, const char *what);
+MPI_Offset eb_to_offset(uint64_t v, const char *what);
 
 void eb_header_encode(const eb_header *h, unsigned char out[EB_HEADER_SIZE]);
 /* Returns NULL on success or a static error message. */

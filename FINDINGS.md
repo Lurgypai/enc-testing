@@ -197,6 +197,40 @@ Departures from the baseline in [AGENTS.md](AGENTS.md#benchmark-design-baseline)
   [verifier buffers](bench/src/enc_verify.c#L181), including the
   verifier's user-controlled batch size. Validate the arithmetic before
   allocating buffers or converting file offsets.
+- **Fixed (2026-12-17, see the commit after `f4b8109`):** the four review
+  issues above now fail clearly with a non-zero exit. The original
+  entries are kept above for reference.
+  - Every results-file write, flush, and close is checked. A `--results`
+    path that resolves to a data file (including through symlinks or
+    hard links) is rejected.
+  - A failed delete of the previous output aborts the run. The timed
+    open now uses `MPI_MODE_EXCL`, and an untimed check after the last
+    trial compares each kept file's size with the expected size.
+    `open_s` now times an exclusive create. Its cost on Lustre is
+    untested.
+  - `--trials + --warmup` is limited to 2^32 − 1 because the nonce
+    trial field is 32 bits. Other numeric options are validated.
+  - Buffer sizes and offsets use checked arithmetic. `enc_verify`
+    validates every header field and the file size before allocating
+    anything.
+  - The Worker also fixed four related problems:
+    - Error messages were lost when `MPI_Abort` killed processes before
+      Hydra forwarded their stderr. The program now pauses 0.3 s before
+      aborting. Whether that is enough under `srun` is untested.
+    - The staging buffer was oversized when the chunk size exceeded the
+      payload.
+    - `enc_verify` passed the wrong output capacity to `enc_ctx_open`.
+    - Return values from the results-header helper calls were unchecked.
+  - Supervisor check: the reproducers for `/dev/full`, a results path
+    that is the data file, a directory without write permission, and the
+    trial-count overflow all exit non-zero. A truncated file and a
+    corrupted header field make `enc_verify` exit 1. A 4-writer,
+    3-verifier matrix passed for all suites and layouts. 8/8 CTests pass.
+- **Local MPI is intermittent (2026-12-17):** the review session and the
+  Task 4 Worker needed `UCX_TLS=self,sysv MPIR_CVAR_NOLOCAL=1` because of
+  UCX shared-memory errors. Supervisor runs in the same period did not.
+  Hypothesis: the errors depend on the sandbox or shared-memory state
+  of the session that launches the job.
 
 ## Insights
 

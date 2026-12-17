@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 
 const char *eb_prog = "enc_bench";
 
@@ -26,8 +27,15 @@ void eb_die(const char *fmt, ...)
     va_end(ap);
     fputc('\n', stderr);
     fflush(stderr);
-    if (initialized && !finalized)
+    if (initialized && !finalized) {
+        /* Give the launcher a moment to forward the message: MPI_Abort can
+         * kill every process before their stderr has been relayed (seen
+         * with MPICH Hydra, where the message was lost in most 2-rank
+         * runs). */
+        const struct timespec pause = {0, 300 * 1000 * 1000};
+        nanosleep(&pause, NULL);
         MPI_Abort(MPI_COMM_WORLD, 1);
+    }
     exit(1);
 }
 
@@ -265,6 +273,52 @@ uint64_t eb_chunk_len(uint64_t total, uint64_t chunk, uint64_t index)
     return total - start < chunk ? total - start : chunk;
 }
 
+uint64_t eb_range_plain(uint64_t total, uint64_t chunk, uint64_t first, uint64_t count)
+{
+    if (!count)
+        return 0;
+    /* Chunks before the global last one are full and start below total, so
+     * neither product overflows. */
+    const uint64_t last = first + count; /* <= num_chunks */
+    const uint64_t end = last >= eb_num_chunks(total, chunk) ? total : last * chunk;
+    return end - first * chunk;
+}
+
+int eb_mul_u64(uint64_t a, uint64_t b, uint64_t *out)
+{
+    return __builtin_mul_overflow(a, b, out) ? -1 : 0;
+}
+
+int eb_add_u64(uint64_t a, uint64_t b, uint64_t *out)
+{
+    return __builtin_add_overflow(a, b, out) ? -1 : 0;
+}
+
+int eb_file_size(uint64_t total, uint64_t chunk, uint64_t tag, uint64_t first, uint64_t count, uint64_t *out)
+{
+    uint64_t tags, size;
+    if (eb_mul_u64(count, tag, &tags) || eb_add_u64(eb_range_plain(total, chunk, first, count), tags, &size) ||
+        eb_add_u64(size, EB_HEADER_SIZE, &size) || size > (uint64_t)INT64_MAX)
+        return -1;
+    *out = size;
+    return 0;
+}
+
+size_t eb_to_size(uint64_t v, const char *what)
+{
+    if (v > SIZE_MAX)
+        eb_die("%s: %" PRIu64 " bytes does not fit in size_t", what, v);
+    return (size_t)v;
+}
+
+MPI_Offset eb_to_offset(uint64_t v, const char *what)
+{
+    /* MPI_Offset is a signed integer at least 64 bits wide in practice. */
+    if (sizeof(MPI_Offset) < sizeof(int64_t) || v > (uint64_t)INT64_MAX)
+        eb_die("%s: offset %" PRIu64 " does not fit in MPI_Offset", what, v);
+    return (MPI_Offset)v;
+}
+
 static void put32(unsigned char *p, uint32_t v)
 {
     for (int i = 0; i < 4; i++)
@@ -342,11 +396,27 @@ const char *eb_header_decode(const unsigned char in[EB_HEADER_SIZE], eb_header *
     if (h->chunk_size == 0 || h->nranks == 0)
         return "zero chunk size or rank count";
     if (h->suite == EB_SUITE_NONE ? (h->tag_size || h->nonce_size)
-                                  : (h->nonce_size != EB_NONCE_SIZE || h->tag_size == 0))
+                                  : (h->nonce_size != EB_NONCE_SIZE || h->tag_size == 0 ||
+                                     h->tag_size > EB_MAX_TAG_SIZE))
         return "inconsistent nonce/tag size";
-    if (h->first_chunk > eb_num_chunks(h->total_bytes, h->chunk_size) ||
-        h->num_chunks > eb_num_chunks(h->total_bytes, h->chunk_size) - h->first_chunk)
+    for (size_t i = 44; i < 48; i++)
+        if (in[i])
+            return "nonzero reserved bytes (44..47)";
+    for (size_t i = 80; i < EB_HEADER_SIZE; i++)
+        if (in[i])
+            return "nonzero reserved bytes (80..127)";
+    const uint64_t nchunks = eb_num_chunks(h->total_bytes, h->chunk_size);
+    if (h->first_chunk > nchunks || h->num_chunks > nchunks - h->first_chunk)
         return "chunk range exceeds payload";
+    if (h->layout == EB_LAYOUT_SHARED
+            ? (h->file_rank != EB_FILE_RANK_SHARED || h->first_chunk != 0 || h->num_chunks != nchunks)
+            : h->file_rank >= h->nranks)
+        return "file rank or chunk range inconsistent with layout";
+    /* The whole payload in one file (the shared layout) must have a
+     * representable size; this bounds every offset and record size. */
+    uint64_t size;
+    if (eb_file_size(h->total_bytes, h->chunk_size, h->tag_size, 0, nchunks, &size))
+        return "payload and tags overflow a 64-bit file offset";
     return NULL;
 }
 

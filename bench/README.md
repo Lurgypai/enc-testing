@@ -77,15 +77,22 @@ mpiexec -n 4 .setup/local/install/bin/enc_bench \
 | `--chunk-size SIZE` | `1Mi` | Plaintext bytes per sealed chunk. |
 | `--layout shared\|per-rank` | `shared` | One file opened on `MPI_COMM_WORLD`, or one file per rank opened on `MPI_COMM_SELF`. |
 | `--output PREFIX` | `./enc_bench_out` | Files are `PREFIX.shared.dat` or `PREFIX.rankNNNNNN.dat` (6-digit writer rank). The directory must exist. |
-| `--results PATH` | `PREFIX.results.tsv` | Results file (written by rank 0). |
+| `--results PATH` | `PREFIX.results.tsv` | Results file (written by rank 0). In `io` mode it must not be one of the run's data files (checked by name, by resolved path including symlinks, and by inode if both exist). |
 | `--batch-chunks N` | all of the rank's chunks | Chunks per encrypt-then-write batch. |
 | `--sync` | off | Call `MPI_File_sync` before close and count it in I/O time. Recorded as `sync=on/off`. |
 | `--trials N` | 1 | Measured trials. |
-| `--warmup N` | 0 | Warmup trials run first, recorded with `warmup=1`, excluded from the summary. |
+| `--warmup N` | 0 | Warmup trials run first, recorded with `warmup=1`, excluded from the summary. `warmup + trials` must be at most 4294967295, the 32-bit nonce trial field. |
 
-Exit status: 0 on success; 2 for a usage error, unavailable suite/library,
-or a missing/malformed `EW_KEY` (a clear message, no MPI abort); any MPI
-or enc_wrapper failure prints the failing call and calls `MPI_Abort`.
+Exit status: 0 on success; 2 for a usage error (including an out-of-range
+`--trials`/`--warmup`, a payload whose shared file size with tags and
+header would not fit in a signed 64-bit `MPI_Offset`, or a `--results`
+path that is a data file), unavailable suite/library, or a
+missing/malformed `EW_KEY` (a clear message on rank 0, no MPI abort). Any
+MPI or enc_wrapper failure, a failed write/flush/close of the results
+file (for example a full disk), a failure to delete a previous output
+file other than "no such file", and a wrong file size after the last
+trial print the failing call and call `MPI_Abort`. Before aborting, the
+failing rank waits 0.3 s so the launcher can forward its message.
 
 ### Work distribution
 
@@ -107,8 +114,9 @@ is generated into the rank's plaintext buffer before the first trial, and
 ### Memory
 
 Per rank: the plaintext buffer (the rank's payload bytes), plus for
-encrypted suites one staging buffer of `batch_chunks * (chunk_size +
-tag_size)` bytes that receives ciphertext and tags before each write.
+encrypted suites one staging buffer of `batch_chunks * (min(chunk_size,
+total_bytes) + tag_size)` bytes (`batch_chunks` capped at the rank's
+chunk count) that receives ciphertext and tags before each write.
 With the default (all chunks in one batch) that is about twice the rank's
 payload. `--batch-chunks 1` needs payload + one chunk. Both buffers are
 allocated and touched before the first trial. `none` uses no staging
@@ -139,14 +147,18 @@ key decode, `enc_ctx_create` (one context per rank, reused across
 trials), buffer allocation and page touch, plaintext generation, results
 file creation.
 
-Untimed per trial: deleting the previous trial's file(s)
-(`MPI_File_delete`, so each trial creates a fresh file), then
-`MPI_Barrier`.
+Untimed per trial: deleting the previous trial's (or a previous run's)
+file(s) with `MPI_File_delete`, so each trial creates a fresh file, then
+`MPI_Barrier`. A delete that fails for any reason other than a missing
+file aborts the run, because a surviving file could keep stale trailing
+bytes.
 
 Timed region, started right after the barrier (`t_start`):
 
-1. `open_s`: `MPI_File_open` (collective on `MPI_COMM_WORLD` for
-   `shared`, `MPI_COMM_SELF` for `per-rank`).
+1. `open_s`: `MPI_File_open` with `MPI_MODE_CREATE | MPI_MODE_EXCL |
+   MPI_MODE_WRONLY` (collective on `MPI_COMM_WORLD` for `shared`,
+   `MPI_COMM_SELF` for `per-rank`). `EXCL` makes the open fail rather
+   than reuse a file that still exists.
 2. Header write (rank 0 for `shared`, every rank for `per-rank`), counted
    in `write_s`.
 3. For each batch: `enc_s` accumulates the seal loop (nonce construction
@@ -169,7 +181,9 @@ rank's `total_s` for throughput and the per-column breakdown to see where
 time went.
 
 A closing `MPI_Barrier`, the gathers to rank 0, and writing results rows
-are untimed.
+are untimed. After the last trial, an untimed check reopens the kept
+file(s) read-only and aborts if a size differs from the expected
+`128 + sum(len_g + T)`.
 
 ### Results file
 
@@ -239,11 +253,14 @@ mpiexec -n 3 .setup/local/install/bin/enc_verify --input .setup/local/runs/examp
 | `--input PREFIX` | required | The `--output` prefix given to `enc_bench`. |
 | `--layout auto\|shared\|per-rank` | `auto` | `auto` picks whichever of `PREFIX.shared.dat` / `PREFIX.rank000000.dat` exists (error if both). |
 | `--lib gcrypt\|nettle` | `gcrypt` | Backend used to open chunks; independent of the writer's backend. |
-| `--batch-chunks N` | 16 | Records read per `MPI_File_read_at`. Memory: `N * (C + T) + 2 * C`, plus one chunk allocated inside `enc_ctx_open`. |
+| `--batch-chunks N` | 16 | Records read per `MPI_File_read_at`, capped at the largest file's chunk count. Memory: `N * (L + T) + 2 * L` with `L = min(C, total)`, plus one chunk allocated inside `enc_ctx_open`. |
 | `--max-report N` | 5 | Failing chunks listed per rank. |
 
-It validates every header (magic, version, sizes, consistency between
-per-rank files, expected chunk ranges) and the file sizes, then opens every
+It validates every header field (magic, version, header size, suite,
+layout, nonce and tag sizes, zero reserved bytes, writer rank and chunk
+range for the layout, a payload-plus-tags size that fits a signed 64-bit
+offset, and consistency between per-rank files) and checks the file size
+against the header before allocating any buffer from it. Then it opens every
 chunk with `enc_ctx_open` and compares against the regenerated plaintext.
 It prints files, chunks expected/checked, authentication failures, and
 plaintext mismatches. Exit status: 0 only if every chunk was checked,

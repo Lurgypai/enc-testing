@@ -14,6 +14,7 @@ typedef struct vstate {
     enc_ctx *ctx;
     eb_header ref; /* header of the first file; all files must agree */
     uint64_t tag, rec, nchunks;
+    uint64_t max_len; /* longest chunk: min(chunk_size, total_bytes) */
     uint64_t batch;
     unsigned char *recbuf, *outbuf, *expbuf;
     uint64_t checked, auth_fail, mismatch, reported, max_report;
@@ -48,7 +49,8 @@ static void check_range(vstate *v, MPI_File fh, const char *path, uint64_t rel0,
         uint64_t bytes = 0;
         for (uint64_t k = 0; k < nb; k++)
             bytes += eb_chunk_len(total, C, g0 + b0 + k) + T;
-        eb_read_full(fh, (MPI_Offset)(EB_HEADER_SIZE + (rel0 + b0) * v->rec), v->recbuf, bytes, path);
+        /* Offsets and sizes are bounded by the validated file size. */
+        eb_read_full(fh, (MPI_Offset)(EB_HEADER_SIZE + (rel0 + b0) * v->rec), v->recbuf, (size_t)bytes, path);
         for (uint64_t k = 0; k < nb; k++) {
             const uint64_t g = g0 + b0 + k;
             const uint64_t len = eb_chunk_len(total, C, g);
@@ -58,7 +60,7 @@ static void check_range(vstate *v, MPI_File fh, const char *path, uint64_t rel0,
                 unsigned char nonce[EB_NONCE_SIZE];
                 eb_make_nonce(nonce, v->ref.trial, g);
                 enc_status st = enc_ctx_open(v->ctx, nonce, EB_NONCE_SIZE, NULL, 0, in, len, in + len, T,
-                                             v->outbuf, C);
+                                             v->outbuf, v->max_len);
                 v->checked++;
                 if (st == ENC_ERR_AUTHENTICATION) {
                     v->auth_fail++;
@@ -84,7 +86,7 @@ static void check_size(MPI_File fh, const char *path, uint64_t expected)
 {
     MPI_Offset size = 0;
     eb_mpi_check(MPI_File_get_size(fh, &size), "MPI_File_get_size");
-    if ((uint64_t)size != expected)
+    if (size < 0 || (uint64_t)size != expected)
         eb_die("%s is %lld bytes; header implies %" PRIu64, path, (long long)size, expected);
 }
 
@@ -178,9 +180,29 @@ int main(int argc, char **argv)
     read_header(fh, ref_path, &v.ref);
     if (v.ref.layout != (uint32_t)layout)
         eb_die("%s: header layout is %s", ref_path, eb_layout_name((eb_layout)v.ref.layout));
+    /* eb_header_decode has validated every field, including that the whole
+     * payload with tags fits in an MPI_Offset, so the sums and products
+     * below cannot overflow. Check the reference file's size before sizing
+     * any buffer from its header. */
     v.tag = v.ref.tag_size;
     v.rec = v.ref.chunk_size + v.tag;
     v.nchunks = eb_num_chunks(v.ref.total_bytes, v.ref.chunk_size);
+    v.max_len = v.ref.chunk_size < v.ref.total_bytes ? v.ref.chunk_size : v.ref.total_bytes;
+    uint64_t ref_size, max_file_chunks;
+    if (layout == EB_LAYOUT_SHARED) {
+        max_file_chunks = v.nchunks;
+    } else {
+        if (v.ref.file_rank != 0)
+            eb_die("%s: header names writer rank %" PRIu32 ", expected 0", ref_path, v.ref.file_rank);
+        uint64_t f0, n0;
+        eb_distribute(v.nchunks, v.ref.nranks, 0, &f0, &n0);
+        if (v.ref.first_chunk != f0 || v.ref.num_chunks != n0)
+            eb_die("%s: unexpected chunk range", ref_path);
+        max_file_chunks = n0; /* rank 0 holds the largest per-rank range */
+    }
+    if (eb_file_size(v.ref.total_bytes, v.ref.chunk_size, v.tag, v.ref.first_chunk, v.ref.num_chunks, &ref_size))
+        eb_die("%s: header sizes overflow", ref_path); /* unreachable after decode */
+    check_size(fh, ref_path, ref_size);
 
     if (v.ref.suite != EB_SUITE_NONE) {
         enc_suite_info info;
@@ -207,15 +229,21 @@ int main(int argc, char **argv)
         eb_enc_check(st, "enc_ctx_create");
     }
 
-    v.recbuf = eb_xmalloc(batch * v.rec, "read buffer");
-    v.outbuf = eb_xmalloc(v.ref.chunk_size, "plaintext buffer");
-    v.expbuf = eb_xmalloc(v.ref.chunk_size, "expected-plaintext buffer");
+    /* Buffers are bounded by the size-checked reference file: no file holds
+     * more chunks than rank 0's (or the shared) file, a batch of two or more
+     * chunks implies full chunks, and one chunk needs max_len + tag. */
+    if (v.batch > max_file_chunks)
+        v.batch = max_file_chunks ? max_file_chunks : 1;
+    uint64_t recbuf_size;
+    if (eb_mul_u64(v.batch, v.max_len + v.tag, &recbuf_size))
+        eb_die("read buffer size overflows"); /* unreachable: bounded by the file size */
+    v.recbuf = eb_xmalloc(eb_to_size(recbuf_size, "read buffer"), "read buffer");
+    v.outbuf = eb_xmalloc(eb_to_size(v.max_len, "plaintext buffer"), "plaintext buffer");
+    v.expbuf = eb_xmalloc(eb_to_size(v.max_len, "plaintext buffer"), "expected-plaintext buffer");
     uint64_t files = 0;
 
     if (layout == EB_LAYOUT_SHARED) {
-        if (v.ref.first_chunk != 0 || v.ref.num_chunks != v.nchunks || v.ref.file_rank != EB_FILE_RANK_SHARED)
-            eb_die("%s: shared header has inconsistent chunk range", shared_path);
-        check_size(fh, shared_path, EB_HEADER_SIZE + v.ref.total_bytes + v.nchunks * v.tag);
+        /* Header range and file size were checked above. */
         uint64_t first, count;
         eb_distribute(v.nchunks, nranks, rank, &first, &count);
         check_range(&v, fh, shared_path, first, first, count);
@@ -237,10 +265,10 @@ int main(int argc, char **argv)
                 eb_die("%s: header does not match %s (files from different runs or trials?)", path, rank0_path);
             if (h.file_rank != f || h.first_chunk != first || h.num_chunks != count)
                 eb_die("%s: unexpected file rank or chunk range", path);
-            uint64_t payload = 0;
-            for (uint64_t g = first; g < first + count; g++)
-                payload += eb_chunk_len(v.ref.total_bytes, v.ref.chunk_size, g) + v.tag;
-            check_size(fh, path, EB_HEADER_SIZE + payload);
+            uint64_t fsize;
+            if (eb_file_size(v.ref.total_bytes, v.ref.chunk_size, v.tag, first, count, &fsize))
+                eb_die("%s: header sizes overflow", path); /* unreachable after decode */
+            check_size(fh, path, fsize);
             check_range(&v, fh, path, 0, first, count);
             eb_mpi_check(MPI_File_close(&fh), "MPI_File_close");
             files++;
@@ -258,7 +286,8 @@ int main(int argc, char **argv)
                " mismatches=%" PRIu64 "\n",
                global[0], v.nchunks, global[1], global[2], global[3]);
         printf("  result: %s\n", pass ? "PASS" : "FAIL");
-        fflush(stdout);
+        if (fflush(stdout) || ferror(stdout))
+            eb_die("writing the result to stdout failed");
     }
 
     enc_ctx_destroy(v.ctx);
