@@ -53,6 +53,25 @@ here. Raw results are archived separately and indexed in
   `env.sh` twice under `set -u` produced no duplicate `PATH` entries,
   and the tarball hashes matched the pinned values.
 
+- **2026-12-17:** Added `scripts/perlmutter/`.
+  - `env.sh` loads `cpu PrgEnv-gnu cray-mpich` (and `cmake` only if
+    older than 3.20), exports `CRAYPE_LINK_TYPE=dynamic`, and is sourced
+    by `setup.sh --profile perlmutter`. `SETUP_SKIP_MODULES=1` skips the
+    module loads.
+  - `job.sh [plan] smoke|compute|io` is the stage runner for sbatch or
+    salloc. Each writer gets a fresh `EW_KEY`, kept only in the launch
+    environment. Each case gets its own directory, the TSV row counts
+    are checked, and a `cases.tsv` summary marks PASS or FAIL. The smoke
+    stage adds the Nettle cases and an MPI_Abort forwarding check.
+    `compute` takes `ENC_LAUNCH_OPTS` for placement variants and records
+    the binding with `probe-binding.sh`.
+  - `README.md` has the commands.
+  - Supervisor check: local smoke at small sizes passed 18/18, including
+    the expected failures. The abort message reached the log, and a grep
+    of the run dir for the key found nothing. None of this has been
+    tested on Perlmutter yet, including the Lmod init in batch jobs, the
+    sbatch path, srun binding output, and abort forwarding under srun.
+
 ## Environment and setup
 
 - **Local workstation (2026-12-16):** Debian, GCC 14.2.0, MPICH (Hydra
@@ -112,6 +131,35 @@ here. Raw results are archived separately and indexed in
   through its matching readback. Confirm the timing TSV has a row for
   every rank and trial, check file sizes and readback, and reconcile the
   job and step exit codes with `sacct` before trying two nodes.
+
+- **First Perlmutter build and 1-node smoke test (2026-12-17, user run,
+  Slurm job 63381314 on nid200003):**
+  - The build used bench `16bd306` and enc_wrapper `388a5be`, both
+    clean, with `--profile perlmutter`. The user loaded
+    `cpu PrgEnv-gnu cray-mpich` and set `CRAYPE_LINK_TYPE=dynamic` by
+    hand, because the profile still has those lines commented out. The
+    compiler was Cray `cc` (craype 2.7.36), and the default CMake 3.28.3
+    was new enough without a `cmake` module.
+  - **Perlmutter has no usable system Libgcrypt.** Setup built Libgcrypt
+    1.11.2 and libgpg-error 1.56 locally in `.setup/install`. System
+    Nettle 3.9.1 (`/usr/lib64/libnettle.so.8`) was used. `ldd` on a
+    compute node resolved the local libraries through RUNPATH.
+  - Write and readback passed 12/12: 1 writer with 2 verifiers and 8
+    writers with 3 verifiers, × plaintext, AES-256-GCM, and
+    ChaCha20-Poly1305 × shared and per-rank, with a 67,121,234-byte
+    payload, `--trials 2 --warmup 1`, Libgcrypt, and a fresh key per
+    case. Each TSV had the expected row count.
+  - Compute mode completed for 1, 8, 32, 64, and 128 ranks with both
+    AEAD suites.
+  - A missing key printed the error on every rank under `srun`, with
+    exit 2. A flipped byte gave `auth_failures=1` and exit 1. Rerunning
+    over an existing prefix (3 MiB, then 1 MiB) read back as PASS, so
+    the delete plus `MPI_MODE_EXCL` open works on Lustre (`$PSCRATCH`).
+  - `sacct` showed all 44 steps `COMPLETED 0:0` except the two
+    intentional failures (`.34` exit 2 and `.38` exit 1).
+  - **Not yet run:** the Nettle write and readback cases. The MPI_Abort
+    path under `srun` is also untested, because both failure checks
+    exited normally.
 
 ## `enc_wrapper` changes
 
@@ -242,9 +290,28 @@ Departures from the baseline in [AGENTS.md](AGENTS.md#benchmark-design-baseline)
   open, write, sync, and close so this stays visible. Compare per-rank
   `write_s` as well as `io_s` when reading shared-file results.
 
+- **Encryption-only throughput plateaus at about 100 GiB/s per node
+  (2026-12-17, job 63381314):** in compute mode with 1 GiB per rank,
+  `--cpu-bind=cores`, and default placement, both suites scaled almost
+  linearly to 8 ranks. AES-256-GCM went from 6.8 to 53 GiB/s and
+  ChaCha20-Poly1305 from 3.2 to 26 GiB/s. Both then flattened at about
+  92–104 GiB/s for 32, 64, and 128 ranks, and at 128 ranks the two
+  suites were equal (about 102.6 GiB/s). Per-rank throughput at 128
+  ranks was about 0.8 GiB/s.
+  - **Hypothesis:** memory bandwidth is the limit. Sealing reads the
+    plaintext and writes ciphertext into a staging buffer that does not
+    fit in cache, so it moves at least 2–3 bytes of memory traffic per
+    payload byte. That brings the plateau close to the node's DRAM
+    bandwidth, and explains why the cipher choice stops mattering.
+  - **Untested:** rank placement across sockets and NUMA domains, CPU
+    frequency under load, and the effect of `--batch-chunks` (staging
+    buffer size). A controlled test should vary these.
+
 ## Results index
 
 Map each archived result set to its project stage, revisions, and
 configuration once the archiving method is agreed.
 
-_No entries yet._
+| Stage | Location | Revisions | Configuration |
+| --- | --- | --- | --- |
+| Perlmutter 1-node smoke (2026-12-17) | `$PSCRATCH/enc-testing/smoke-63381314` (user's scratch, not archived) | bench `16bd306`, enc_wrapper `388a5be`, Libgcrypt 1.11.2 (local) | Job 63381314. Write and readback on 1 and 8 ranks, plus compute mode at 1–128 ranks with 1 GiB per rank. |

@@ -38,6 +38,10 @@
 #   SETUP_LOCAL_DEPS           1 = same as --local-deps.
 #   PKG_CONFIG_PATH            Point at custom libgcrypt/gpg-error/nettle installs.
 #   CC                         C compiler (perlmutter defaults to Cray cc).
+#   SETUP_SKIP_MODULES         1 = perlmutter profile skips the module loads in
+#                              scripts/perlmutter/env.sh (environment prepared
+#                              by the caller). Without it, a missing `module`
+#                              command is an error.
 #   SETUP_DEPS_CC              C compiler for local deps. Default: $CC.
 #   ENC_WRAPPER_SOURCE_DIR     enc_wrapper checkout. Default: <repo>/enc_wrapper.
 #   SETUP_ROOT                 Setup tree. Default: <repo>/.setup.
@@ -86,13 +90,15 @@ case $profile in
         jobs=${jobs:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}
         ;;
     perlmutter)
-        # Perlmutter hook. Untested from this project. The module names below
-        # are the ones used by ../alternate-dml-testing/scripts/profiles/perlmutter.sh;
-        # TODO: verify on Perlmutter. If Cray provides no libgcrypt/gpg-error/
-        # nettle .pc files, the local dependency build below is used.
-        # module load cpu PrgEnv-gnu cray-mpich
-        # module load cmake   # if the default cmake is older than 3.20
-        # export CRAYPE_LINK_TYPE=dynamic
+        # Loads cpu PrgEnv-gnu cray-mpich (and cmake if needed) and exports
+        # CRAYPE_LINK_TYPE=dynamic MPICH_GPU_SUPPORT_ENABLED=0. With
+        # SETUP_SKIP_MODULES=1 it skips the module commands. .setup/env.sh is
+        # not sourced here: this run decides which local deps to use.
+        # Perlmutter has no usable system libgcrypt, so the local dependency
+        # build below is used for it.
+        if ! ENC_ENV_NO_SETUP_ENV=1 source "$repo_dir/scripts/perlmutter/env.sh"; then
+            die "Perlmutter environment setup failed (scripts/perlmutter/env.sh, see above). Set SETUP_SKIP_MODULES=1 to prepare the environment yourself."
+        fi
         export CC=${CC:-cc}  # Cray compiler wrapper; MPICC is not needed for the wrapper itself
         jobs=${jobs:-8}
         ;;
