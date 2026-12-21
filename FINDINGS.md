@@ -209,7 +209,13 @@ here. Raw results are archived separately and indexed in
     log. The step ends as **`CANCELLED`, exit `0:15`**, and the launcher
     returns 143 (SIGTERM), not `FAILED`. `collect.sh` flagged this step
     as unusual. That is a false alarm: an abort step should be expected
-    to end `CANCELLED`.
+    to end `CANCELLED`. Fixed in the commit after `bb532f4`: `collect.sh` now
+    treats a `CANCELLED` step as expected in the abort check only. It
+    still flags `CANCELLED` in other cases, and OOM or TIMEOUT
+    everywhere. Verified by replaying the job's sacct rows.
+  - **Open:** `collect.sh` exits 1 silently, with no report and nothing
+    on stderr, when its reconciliation awk errors. A Worker found this
+    while making the abort-check fix.
   - Step `MaxRSS` reads 0 for these short steps, so it is not useful for
     memory checks at this scale.
   - The collector and setup ran at `eb804ff`, before the pipefail fix

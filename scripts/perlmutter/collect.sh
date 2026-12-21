@@ -462,9 +462,14 @@ collect_one() {
                     if (state ~ /^(RUNNING|PENDING)/) { printf "  RUNNING   %-12s %-55s %s\n", id, name, state; nrun++; next }
                     if (!bad) { nok++; next }
                     # A plain non-zero exit (FAILED) in a case that PASSed is an
-                    # expected-failure check. Any other state is always flagged.
+                    # expected-failure check. In check-abort-forwarded, CANCELLED
+                    # (sacct may print "CANCELLED by <uid>") is expected too:
+                    # MPI_Abort under srun makes Slurm cancel the step with
+                    # SIGTERM (seen as CANCELLED 0:15, launcher rc 143). Any
+                    # other state is always flagged.
+                    expfail = (state == "FAILED" || (best == "check-abort-forwarded" && state ~ /^CANCELLED( by [0-9]+)?$/))
                     if (best == "") { printf "  FLAG      %-12s %-55s %s exit=%s: no matching case in cases.tsv\n", id, name, state, code; nflag++ }
-                    else if (cases[best] == "PASS" && state == "FAILED") { printf "  expected  %-12s %-55s %s exit=%s (case %s PASS)\n", id, name, state, code, best; nexp++ }
+                    else if (cases[best] == "PASS" && expfail) { printf "  expected  %-12s %-55s %s exit=%s (case %s PASS)\n", id, name, state, code, best; nexp++ }
                     else if (cases[best] == "PASS") { printf "  FLAG      %-12s %-55s %s exit=%s: case %s PASSed, but the step state is unusual\n", id, name, state, code, best; nflag++ }
                     else { printf "  FLAG      %-12s %-55s %s exit=%s: case %s is %s\n", id, name, state, code, best, cases[best]; nflag++ }
                 }

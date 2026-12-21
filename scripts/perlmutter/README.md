@@ -106,9 +106,12 @@ command prints their paths.
 - The report has the job state, PASS/FAIL counts and `job.sh` exit status
   for each run dir, `sacct` with each step matched to its case (failed
   steps of the expected-failure checks are marked `expected`, anything
-  else is `FLAG`), the `.out` summary (the whole `.out` if it is small),
-  every `cases.tsv`, log tails of FAIL and unfinished cases, the
-  environment (modules, nodes, `srun --version`, build-info), and for
+  else is `FLAG`; the `check-abort` step of `check-abort-forwarded` is
+  expected to end `CANCELLED` 0:15 with launcher status 143, because
+  Slurm cancels a step that calls MPI_Abort with SIGTERM), the `.out`
+  summary (the whole `.out` if it is small), every `cases.tsv`, log
+  tails of FAIL and unfinished cases, the environment (modules, nodes,
+  `srun --version`, build-info), and for
   compute and io runs a throughput table and each distinct `binding.txt`.
   It warns if the job is still pending or running; collect again when it
   ends.
