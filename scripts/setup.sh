@@ -530,7 +530,13 @@ compiler=$(sed -n 's/^CMAKE_C_COMPILER:[A-Z]*=//p' "$build_dir/CMakeCache.txt")
 # --- Optional tests ------------------------------------------------------
 if $run_tests; then
     export LD_LIBRARY_PATH="$build_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    if ! ctest --test-dir "$build_dir" -N | grep -q 'Test *#'; then
+    # Capture first: piping into grep -q can SIGPIPE ctest, and pipefail
+    # would then report a revision that has tests as having none.
+    if ! ctest_list=$(ctest --test-dir "$build_dir" -N 2>&1); then
+        printf '%s\n' "$ctest_list" >&2
+        die "'ctest --test-dir $build_dir -N' failed (output above). Build and install succeeded; see $info_file."
+    fi
+    if ! grep -q 'Test *#' <<< "$ctest_list"; then
         die "enc_wrapper $revision registers no CTests (wrapper/CMakeLists.txt has no include(CTest)/add_test). Build and install succeeded; see $info_file."
     fi
     ctest --test-dir "$build_dir" --output-on-failure --no-tests=error

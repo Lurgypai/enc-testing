@@ -106,7 +106,9 @@ trap 'rc=$?; ((rc == 0)) || [[ ! -s $tmp/report.err ]] || { echo "collect.sh: fa
 
 # --- Helpers -----------------------------------------------------------------
 fsize() { stat -c %s -- "$1" 2>/dev/null || echo 0; }
-kv() { [[ -f $1 ]] && sed -n "s/^$2=//p" "$1" | head -n 1 || true; }
+# First "key=value" line's value. awk reads the file itself: no pipe to a
+# reader that exits early, which could SIGPIPE the writer under pipefail.
+kv() { [[ -f $1 ]] && awk -v k="$2=" 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' "$1" || true; }
 indent() { sed 's/^/    /'; }
 section() { printf '\n\n==== %s ====\n' "$*"; }
 sub() { printf '\n--- %s ---\n' "$*"; }
@@ -213,7 +215,7 @@ discover_dirs() {
             smoke-"$id"[-.]*|compute-"$id"[-.]*|io-"$id"[-.]*) ;;
             *) continue ;;
         esac
-        [[ -f $d/cases.tsv || -f $d/job.log || -f $d/config.txt ]] && printf '%s\n' "$d"
+        if [[ -f $d/cases.tsv || -f $d/job.log || -f $d/config.txt ]]; then printf '%s\n' "$d"; fi
     done
 }
 
@@ -241,8 +243,8 @@ collect_one() {
     if $slurm && $have_sacct; then
         if sacct_job=$("$sacct_cmd" -j "$id" -X -n -P \
                 -o JobID,JobName,State,ExitCode,Elapsed,Submit,Start,End,NNodes,AllocCPUS,Partition,QOS,NodeList,WorkDir 2> "$tmp/err"); then
-            workdir=$(printf '%s\n' "$sacct_job" | awk -F'|' 'NF { print $14; exit }')
-            job_state=$(printf '%s\n' "$sacct_job" | awk -F'|' 'NF { split($3, a, " "); print a[1]; exit }')
+            workdir=$(awk -F'|' 'NF { print $14; exit }' <<< "$sacct_job")
+            job_state=$(awk -F'|' 'NF { split($3, a, " "); print a[1]; exit }' <<< "$sacct_job")
         else
             sacct_err=$(cat "$tmp/err")
         fi
@@ -251,7 +253,8 @@ collect_one() {
             || sacct_err+=$(cat "$tmp/err")
     fi
     if $slurm && $have_squeue; then
-        squeue_line=$("$squeue_cmd" -h -j "$id" -o '%T|%M|%R' 2>/dev/null | head -n 1) || squeue_line=
+        squeue_line=$("$squeue_cmd" -h -j "$id" -o '%T|%M|%R' 2>/dev/null) || squeue_line=
+        squeue_line=${squeue_line%%$'\n'*}
         if [[ -n $squeue_line ]]; then job_state=${squeue_line%%|*}; fi
     fi
 
@@ -281,7 +284,7 @@ collect_one() {
         {
             discover_dirs "$id"
             if [[ -n $outf ]]; then
-                sed -n 's/^run_dir=//p' "$outf" | while IFS= read -r d; do [[ -d $d ]] && printf '%s\n' "$d"; done
+                sed -n 's/^run_dir=//p' "$outf" | while IFS= read -r d; do if [[ -d $d ]]; then printf '%s\n' "$d"; fi; done
             fi
         } > "$tmp/dirs"
         while IFS= read -r d; do dirs+=("$(cd -- "$d" && pwd -P)"); done < "$tmp/dirs"
@@ -347,11 +350,11 @@ collect_one() {
             res=$(find "$d" -mindepth 2 -maxdepth 2 -name '*.results.tsv' -print -quit 2>/dev/null)
             if [[ -n $res ]]; then
                 printf 'binaries (results TSV):  enc_bench %s, enc_wrapper %s, %s\n' \
-                    "$(sed -n 's/^# enc_bench_revision=//p' "$res" | head -n 1)" \
-                    "$(sed -n 's/^# enc_wrapper_revision=//p' "$res" | head -n 1)" \
-                    "$(sed -n 's/^# mpi_library=//p' "$res" | head -n 1 | tr -s ' ')"
+                    "$(kv "$res" '# enc_bench_revision')" \
+                    "$(kv "$res" '# enc_wrapper_revision')" \
+                    "$(kv "$res" '# mpi_library' | tr -s ' ')"
                 local brev
-                brev=$(sed -n 's/^# enc_bench_revision=\([0-9a-f]*\).*/\1/p' "$res" | head -n 1)
+                brev=$(kv "$res" '# enc_bench_revision'); brev=${brev%%[!0-9a-f]*}
                 if [[ -f $bi && -n $brev && $brev != "$(kv "$bi" bench_revision)" ]]; then
                     printf 'WARNING: the binaries report a different bench revision than build-info.txt\n'
                 fi
@@ -371,7 +374,7 @@ collect_one() {
             fi
             if $have_sacct; then
                 if [[ -n $sacct_job ]]; then
-                    printf 'sacct job: %s\n' "$(printf '%s\n' "$sacct_job" | awk -F'|' 'NF { printf "state=%s exit=%s elapsed=%s start=%s end=%s nodes=%s partition=%s qos=%s", $3, $4, $5, $7, $8, $9, $11, $12; exit }')"
+                    printf 'sacct job: %s\n' "$(awk -F'|' 'NF { printf "state=%s exit=%s elapsed=%s start=%s end=%s nodes=%s partition=%s qos=%s", $3, $4, $5, $7, $8, $9, $11, $12; exit }' <<< "$sacct_job")"
                 else
                     printf 'sacct job: no record%s\n' "${sacct_err:+ ($sacct_err)}"
                 fi
@@ -407,13 +410,13 @@ collect_one() {
             printf '  summary line: %s\n' "${sumline:-none (the run is still going, or it ended before the summary)}"
             if [[ -z $sumline ]]; then incomplete=${incomplete:-"no summary line in ${d##*/}"}; fi
             rc=$(exit_line "$d/job.log")
-            [[ -z $rc && -n $outf ]] && out_run_dirs "$outf" | grep -qxF -- "$d" && rc=$(exit_line "$outf")
+            [[ -z $rc && -n $outf ]] && grep -qxF -- "$d" <<< "$(out_run_dirs "$outf")" && rc=$(exit_line "$outf")
             printf '  job.sh exit status: %s\n' "${rc:-not recorded}"
             if [[ -n $rc && $rc != 0 ]]; then overall=FAIL; fi
         done
         if [[ -n $sacct_steps ]]; then
             local brc
-            brc=$(printf '%s\n' "$sacct_steps" | awk -F'|' '$1 ~ /\.batch$/ { print $3 " exit=" $4; exit }')
+            brc=$(awk -F'|' '$1 ~ /\.batch$/ { print $3 " exit=" $4; exit }' <<< "$sacct_steps")
             [[ -n $brc ]] && printf 'batch step (sacct): %s\n' "$brc"
         fi
         ((${#dirs[@]})) || overall=FAIL

@@ -121,6 +121,22 @@ here. Raw results are archived separately and indexed in
 
 ## Perlmutter
 
+- **False "registers no CTests" on Perlmutter (2026-12-21, user report):**
+  `setup.sh --profile perlmutter --test` stopped with that error at
+  `388a5be`, which has 8 tests. The cause was `ctest -N | grep -q` under
+  `set -o pipefail`. `grep -q` exits on its first match, so if ctest is
+  still writing, it gets SIGPIPE (exit 141) and the pipeline counts as
+  failed. Whether this happens depends on timing: it never did locally,
+  and it did on Perlmutter. The build and install had succeeded; only the
+  test step was skipped. The fix captures the output first, and reports
+  a failing `ctest -N` as a separate error. The audit found the same race
+  in 8 places in `collect.sh`, where it could kill the script silently
+  with exit 141, plus two loops whose last iteration returned non-zero
+  under `set -e`. All were fixed. Supervisor check: setup with a fake
+  `ctest` that sleeps between lines now passes 8/8. **Lesson:** in these
+  scripts, never put an early-exiting reader (`grep -q`, `head`, or an
+  awk/sed `exit`) at the end of a pipeline in a condition or assignment.
+
 - The `module load` lines in `scripts/setup.sh`'s Perlmutter profile
   come from the sibling's `scripts/profiles/perlmutter.sh` and have not
   been checked yet.
