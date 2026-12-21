@@ -72,6 +72,20 @@ here. Raw results are archived separately and indexed in
     tested on Perlmutter yet, including the Lmod init in batch jobs, the
     sbatch path, srun binding output, and abort forwarding under srun.
 
+- **2026-12-21:** Added `scripts/perlmutter/collect.sh <jobid>`. It
+  combines the job's `.out`, `sacct` (compared against `cases.tsv`), each
+  `cases.tsv`, log tails for failed cases, the environment and build
+  info, and compute binding and throughput into
+  `reports/report-<jobid>.txt`, plus a tarball without data files. Any
+  run of 64 or more hex characters is redacted, which keeps 40-hex git
+  revisions. `job.sh` now prints `== job.sh exit status: N ==`.
+  Supervisor check: a local smoke run with an injected bad suite was
+  reported as FAIL with the failing cases' log tails. A key planted in a
+  log was absent from both the report and the tarball, and the tarball
+  had no `.dat` files. Untested against real Slurm: the `sacct` field
+  output, the state of the MPI_Abort step (`FAILED` or `CANCELLED`), and
+  the grouping of srun binding output.
+
 ## Environment and setup
 
 - **Local workstation (2026-12-16):** Debian, GCC 14.2.0, MPICH (Hydra

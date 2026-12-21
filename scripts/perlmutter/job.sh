@@ -530,7 +530,8 @@ if ! $plan; then
     exec 3>&1 4>&2
     exec > >(tee -a "$run_dir/job.log") 2>&1
     tee_pid=$!
-    trap 'rc=$?; exec 1>&3 2>&4; wait "$tee_pid" 2>/dev/null; exit "$rc"' EXIT
+    # The exit status line is read by collect.sh.
+    trap 'rc=$?; printf "== job.sh exit status: %d ==\n" "$rc" || true; exec 1>&3 2>&4; wait "$tee_pid" 2>/dev/null; exit "$rc"' EXIT
     print_header
     printf 'case\texpect\texit_codes\trows\tbytes_written\tdata_bytes\tresult\tnote\n' > "$cases_tsv"
     # Run environment. EW_KEY is unset above; filter it anyway.

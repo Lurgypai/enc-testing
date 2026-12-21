@@ -3,6 +3,8 @@
 - `env.sh`: the build and run environment. Source it.
 - `job.sh`: the stage runner. Use it with sbatch, inside salloc, or locally.
 - `probe-binding.sh`: prints each rank's CPUs and NUMA nodes. `job.sh` runs it.
+- `collect.sh`: gathers a job's outputs into one report and tarball. See
+  [What to send back](#what-to-send-back).
 
 Stages: `smoke` (write/readback matrix, Nettle, expected-failure and
 MPI_Abort checks), `compute` (encryption-only scaling), and `io` (write
@@ -53,7 +55,8 @@ scripts/perlmutter/job.sh smoke            # then compute, io
 
 Each run writes to `$PSCRATCH/enc-testing/<stage>-<jobid>[-TAG]/`. A
 repeat run in the same allocation gets a `.2`, `.3`, ... suffix. The
-exit status is non-zero if any case fails.
+exit status is non-zero if any case fails. The last line of the output and of
+`job.log` is `== job.sh exit status: N ==`.
 
 ## Overrides (environment variables, also passed through by sbatch)
 
@@ -90,18 +93,44 @@ another one. If MPI fails with UCX shared-memory errors, also export
 
 ## What to send back
 
-- The job ID, and the summary at the end of the `.out` file
-  (`cases.tsv`, bytes written, and the run dir).
-- The output of the `sacct` command printed at the end of the run.
-  Each step's JobName is its case name.
-- From the run dir, tar everything except the `.dat` files:
-  `cases.tsv`, `config.txt`, `build-info.txt`, `modules.txt`,
-  `launcher-version.txt`, `nodes.txt`, `lscpu.txt`, `job.log`, and each
-  case's `*.log`, `*.results.tsv`, and `binding.txt`.
+After each job, collect its outputs (on a login node, from the checkout):
 
-  ```sh
-  tar czf ~/enc-<stage>-<jobid>.tgz --exclude='*.dat' -C "$PSCRATCH/enc-testing" <stage>-<jobid>
-  ```
+```sh
+scripts/perlmutter/collect.sh JOBID        # several job ids are fine
+```
 
-`job-env.txt` holds the job environment without `EW_KEY`. Keys are never
-written. Look through it before you share it.
+Send `report-JOBID.txt`. Send `report-JOBID.tar.gz` too if asked. Both
+go to `$PSCRATCH/enc-testing/reports/` (set it with `--out DIR`), and the
+command prints their paths.
+
+- The report has the job state, PASS/FAIL counts and `job.sh` exit status
+  for each run dir, `sacct` with each step matched to its case (failed
+  steps of the expected-failure checks are marked `expected`, anything
+  else is `FLAG`), the `.out` summary (the whole `.out` if it is small),
+  every `cases.tsv`, log tails of FAIL and unfinished cases, the
+  environment (modules, nodes, `srun --version`, build-info), and for
+  compute and io runs a throughput table and each distinct `binding.txt`.
+  It warns if the job is still pending or running; collect again when it
+  ends.
+- The tarball holds the report, the `.out` file, and the run dirs without
+  `*.dat` files. Binary files are left out and text files over 4 MiB
+  (`ENC_COLLECT_MAX_FILE`) are cut to head and tail; `MANIFEST.txt` lists
+  both.
+- `collect.sh` finds every run dir of the job under `ENC_RUN_ROOT` (default
+  `$PSCRATCH/enc-testing`), including `.2` repeats, `ENC_RUN_TAG` runs, and
+  several stages run in one `salloc`. It finds the `.out` from the `-o`
+  pattern above, or `enc-bench-JOBID.out` in the submit directory. If
+  either is somewhere else, give `--run-dir DIR` (repeatable) or
+  `--out-file FILE`. For a local run, pass the timestamp from the run dir
+  name (`collect.sh 20261221T153303`) or `--run-dir`.
+- Without `sacct`/`squeue` (off Perlmutter) the report says so and goes on.
+  `ENC_SACCT` and `ENC_SQUEUE` override the commands.
+
+Keys are never written. As a second guard, every run of 64 or more hex
+characters is replaced with `<REDACTED-HEX>` in the report and in every
+file in the tarball (git revisions are 40 hex characters and are kept).
+That also hides any SHA-256 digest that happens to be in the job
+environment. The tarball includes `job-env.txt`, the job environment
+without `EW_KEY`; look through it before you share the tarball.
+
+`collect.sh --help` lists every option.
