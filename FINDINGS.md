@@ -191,6 +191,30 @@ here. Raw results are archived separately and indexed in
     path under `srun` is also untested, because both failure checks
     exited normally.
 
+- **Batch smoke stage passed on Perlmutter (2026-12-21, user run, job
+  63631084, nid005961, `qos=debug`, 32 s):** 18/18 PASS, and the job and
+  batch step were `COMPLETED 0:0`. The build was bench and repo `eb804ff`
+  with enc_wrapper `388a5be`. Libgcrypt 1.11.2 and libgpg-error 1.56 were
+  local and Nettle 3.9.1 came from the system, with Cray MPICH 9.1.0
+  (cpe 26.03, PrgEnv-gnu 8.7.0, gcc-native 14) and Slurm 25.11.9.
+  Report: `$PSCRATCH/enc-testing/reports/report-63631084.txt`. This
+  verified several things that were previously untested:
+  - `scripts/perlmutter/env.sh` loads modules inside a batch job. Lmod
+    prints a harmless `"gpu/1.0" replaced with "cpu/1.0"` notice.
+  - `job.sh` finds the repo under sbatch. srun `-J` step names show in
+    `sacct` and match the case names.
+  - Nettle write and readback, plus cross-backend readback with
+    Libgcrypt, passed for AES shared and ChaCha per-rank.
+  - **MPI_Abort under srun:** the error message was forwarded to the
+    log. The step ends as **`CANCELLED`, exit `0:15`**, and the launcher
+    returns 143 (SIGTERM), not `FAILED`. `collect.sh` flagged this step
+    as unusual. That is a false alarm: an abort step should be expected
+    to end `CANCELLED`.
+  - Step `MaxRSS` reads 0 for these short steps, so it is not useful for
+    memory checks at this scale.
+  - The collector and setup ran at `eb804ff`, before the pipefail fix
+    in `3d09fb4`. `collect.sh` happened not to hit the race.
+
 ## `enc_wrapper` changes
 
 Record each change, especially breaking ones: what changed, why, the
@@ -337,6 +361,29 @@ Departures from the baseline in [AGENTS.md](AGENTS.md#benchmark-design-baseline)
     frequency under load, and the effect of `--batch-chunks` (staging
     buffer size). A controlled test should vary these.
 
+- **Backend choice matters a lot (2026-12-21, job 63631084, 8 ranks,
+  64 MiB, small sample):** in smoke-sized io runs, Nettle 3.9.1 reached
+  about 14.9 GiB/s encryption throughput for AES-256-GCM, compared with
+  44 GiB/s for Libgcrypt 1.11.2, which is about 3× slower. For
+  ChaCha20-Poly1305 Nettle reached about 2.9 GiB/s against 20.6 GiB/s,
+  about 7× slower. That is roughly one Libgcrypt rank's ChaCha speed
+  spread over 8 ranks. Hypothesis: the system Nettle 3.9.1 build lacks,
+  or doesn't select, optimized x86-64 code for ChaCha20 or Poly1305 on
+  Milan. Libgcrypt has AVX2 implementations. This needs a compute-mode
+  comparison of the backends before drawing conclusions.
+- **Per-rank files wrote much faster than a shared file (same job, 8
+  ranks, 64 MiB, `$PSCRATCH`):** plaintext I/O reached about 4.8 GiB/s
+  with per-rank files against 0.71 GiB/s with one shared file. AES and
+  ChaCha showed the same gap (about 4.5 against 1.0 GiB/s). With 1 rank
+  the two layouts were equal (about 0.95 GiB/s). Hypothesis: with the
+  default Lustre layout, a small shared file sits on few OSTs and its
+  ranks contend for extent locks, while per-rank files spread across
+  OSTs. These runs were tiny and unsynced, so check stripe settings
+  (`lfs getstripe`) and repeat at the io stage's sizes with `--sync`.
+- The node reported `CPU(s) scaling MHz: 69%` in `lscpu` during the
+  job. This is a reminder to record clock behavior when interpreting
+  the compute plateau.
+
 ## Results index
 
 Map each archived result set to its project stage, revisions, and
@@ -345,3 +392,4 @@ configuration once the archiving method is agreed.
 | Stage | Location | Revisions | Configuration |
 | --- | --- | --- | --- |
 | Perlmutter 1-node smoke (2026-12-17) | `$PSCRATCH/enc-testing/smoke-63381314` (user's scratch, not archived) | bench `16bd306`, enc_wrapper `388a5be`, Libgcrypt 1.11.2 (local) | Job 63381314. Write and readback on 1 and 8 ranks, plus compute mode at 1–128 ranks with 1 GiB per rank. |
+| Perlmutter batch smoke (2026-12-21) | `$PSCRATCH/enc-testing/smoke-63631084`, `reports/report-63631084.{txt,tar.gz}` (user's scratch, not archived) | repo and bench `eb804ff`, enc_wrapper `388a5be`, Libgcrypt 1.11.2 (local), Nettle 3.9.1 (system) | Job 63631084. `job.sh smoke` with 18 cases: 1:2 and 8:3 write/readback, 3 suites, 2 layouts, Nettle and the failure checks. 2 trials and 1 warmup. |
