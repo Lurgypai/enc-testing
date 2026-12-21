@@ -101,8 +101,90 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 collector_rev=$(git -C "$script_dir" rev-parse HEAD 2>/dev/null || echo unknown)
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/enc-collect.XXXXXX")
-# On failure, show what the report section printed to stderr.
-trap 'rc=$?; ((rc == 0)) || [[ ! -s $tmp/report.err ]] || { echo "collect.sh: failed while writing the report; last messages:" >&2; tail -n 20 "$tmp/report.err" >&2; }; rm -rf -- "$tmp"' EXIT
+
+# --- Error handling ------------------------------------------------------------
+# Any failing command, including one inside $(...), <(...), or a pipeline
+# (errtrace makes subshells inherit the ERR trap), is logged to
+# $tmp/failures and to the real stderr. The report section runs with
+# stdout and stderr redirected to files, and an EXIT trap runs with
+# whatever redirection was active when the shell exited, so the original
+# stdout and stderr are kept on their own fds and restored in the trap.
+# On failure the trap prints the report commands' stderr, writes the
+# partial report marked INCOMPLETE, and exits non-zero.
+set -E
+shopt -s inherit_errexit
+exec {out_fd}>&1 {err_fd}>&2
+: > "$tmp/failures"
+phase= cur_id= raw=$tmp/report.raw report=
+
+on_err() {  # STATUS LINE COMMAND
+    local rc=$1 line=$2 cmd=${3%%$'\n'*} where= i msg
+    ((${#3} == ${#cmd})) || cmd+=' ...'
+    ((${#cmd} <= 160)) || cmd="${cmd:0:160} ..."
+    for ((i = 1; i < ${#FUNCNAME[@]}; i++)); do
+        [[ ${FUNCNAME[i]} != main ]] || break
+        where+=" in ${FUNCNAME[i]} (called at line ${BASH_LINENO[i]})"
+    done
+    ((BASH_SUBSHELL == 0)) || where+=", inside a subshell (command or process substitution, or pipeline)"
+    msg="line $line$where: '$cmd' exited with status $rc"
+    printf '%s\n' "$msg" >> "$tmp/failures"
+    printf 'ERROR: collect.sh: %s\n' "$msg" | redact >&"$err_fd"
+}
+trap 'on_err "$?" "$LINENO" "$BASH_COMMAND"' ERR
+
+# write_report [incomplete]: redact $raw (what exists of it) into $report.
+# Sets nred (the caller's, if it has a local one).
+write_report() {
+    [[ -f $raw ]] || : > "$raw"
+    nred=$(grep -oE "$redact_re" "$raw" | wc -l || true)
+    { if [[ ${1:-} == incomplete ]]; then
+          printf '*** INCOMPLETE REPORT: collect.sh failed while writing it. The sections below stop\n'
+          printf '*** where it failed and may be wrong. See "Collector errors" at the end. ***\n'
+          redact < "$tmp/failures" | sed 's/^/*** error: /'
+          printf '\n'
+      fi
+      redact < "$raw"
+      if [[ -s $tmp/report.err ]]; then
+          printf '\n\n==== Collector messages ====\n'
+          redact < "$tmp/report.err"
+      fi
+      if [[ ${1:-} == incomplete ]]; then
+          printf '\n\n==== Collector errors (INCOMPLETE REPORT) ====\n'
+          redact < "$tmp/failures"
+      fi
+      printf '\n\n==== Redaction ====\n'
+      printf 'runs of 64+ hex characters replaced with <REDACTED-HEX>: %d in this report\n' "$nred"
+    } > "$report"
+}
+
+on_exit() {
+    local rc=$?
+    set +e; trap - ERR
+    exec 1>&"$out_fd" 2>&"$err_fd"
+    if [[ -s $tmp/failures || ( $rc -ne 0 && -n $phase ) ]]; then
+        ((rc)) || rc=1
+        [[ -s $tmp/failures ]] || printf 'exit status %d without a failing command (unset variable or signal?) during the %s phase\n' "$rc" "$phase" >> "$tmp/failures"
+        printf 'ERROR: collect.sh: failed during the %s phase of %s\n' "${phase:-setup}" "${cur_id:-(no id)}" >&2
+        if [[ -s $tmp/report.err ]]; then
+            printf 'collect.sh: stderr of the report commands (last 20 lines):\n' >&2
+            tail -n 20 -- "$tmp/report.err" | redact | sed 's/^/    /' >&2
+        fi
+        case $phase in
+            discovery|report)
+                write_report incomplete
+                printf 'collect.sh: wrote the partial report, marked INCOMPLETE: %s (no tarball)\n' "$report" >&2 ;;
+            tarball)
+                { printf '\n\n==== INCOMPLETE: collect.sh failed after writing this report; no tarball ====\n'
+                  redact < "$tmp/failures"; } >> "$report"
+                printf 'collect.sh: the report was written, but the tarball failed: %s (marked INCOMPLETE at the end)\n' "$report" >&2 ;;
+            *)
+                printf 'collect.sh: no report written\n' >&2 ;;
+        esac
+    fi
+    rm -rf -- "$tmp"
+    exit "$rc"
+}
+trap on_exit EXIT
 
 # --- Helpers -----------------------------------------------------------------
 fsize() { stat -c %s -- "$1" 2>/dev/null || echo 0; }
@@ -235,6 +317,8 @@ any_missing=false
 collect_one() {
     local id=$1 dirs=() d outf= sacct_job= sacct_steps= workdir= job_state= squeue_line=
     local cand
+    cur_id=$id phase=discovery report=$outdir/report-$id.txt
+    rm -f -- "$raw" "$tmp/report.err"
     : > "$tmp/notes"
 
     # Slurm queries (only for numeric ids).
@@ -290,7 +374,8 @@ collect_one() {
         while IFS= read -r d; do dirs+=("$(cd -- "$d" && pwd -P)"); done < "$tmp/dirs"
     fi
     if ((${#dirs[@]})); then
-        mapfile -t dirs < <(printf '%s\n' "${dirs[@]}" | sort_dirs)
+        printf '%s\n' "${dirs[@]}" | sort_dirs > "$tmp/dirs.sorted"
+        mapfile -t dirs < "$tmp/dirs.sorted"
     fi
     # .out from the repo dir recorded by job.sh (the default sbatch output).
     if [[ -z $outf && ${#dirs[@]} -gt 0 ]] && $slurm; then
@@ -305,7 +390,7 @@ collect_one() {
         any_missing=true
     fi
 
-    local raw=$tmp/report.raw
+    phase=report
     {
         # 1. Header --------------------------------------------------------
         printf 'enc-testing job report: %s\n' "$id"
@@ -396,7 +481,8 @@ collect_one() {
             local c n p f o rc sumline
             printf '%s\n' "${d##*/}"
             if [[ -f $d/cases.tsv ]]; then
-                read -r n p f o < <(case_counts "$d/cases.tsv")
+                case_counts "$d/cases.tsv" > "$tmp/counts"
+                read -r n p f o < "$tmp/counts"
                 printf '  cases: %d  PASS: %d  FAIL: %d%s\n' "$n" "$p" "$f" "$( ((o)) && printf '  other: %d' "$o")"
                 tp=$((tp + p)) tf=$((tf + f))
                 ((f == 0)) || overall=FAIL
@@ -613,6 +699,7 @@ collect_one() {
             done
             if [[ -s $tmp/bind.idx ]]; then
                 local sum lines cases_with
+                awk -F'\t' '!seen[$1]++' "$tmp/bind.idx" > "$tmp/bind.groups"
                 while IFS=$'\t' read -r sum lines bf; do
                     groups=$((groups + 1))
                     cases_with=$(awk -F'\t' -v s="$sum" '$1 == s { n = $3; sub(/\/binding\.txt$/, "", n); sub(/.*\//, "", n); printf "%s%s", c, n; c = ", " }' "$tmp/bind.idx")
@@ -620,7 +707,7 @@ collect_one() {
                     printf '%s\n' "$(grep -m1 '^\$ ' "$bf" || true)" | indent
                     norm_binding "$bf" > "$tmp/bind.cur"
                     show_file "$tmp/bind.cur" 300 | indent
-                done < <(awk -F'\t' '!seen[$1]++' "$tmp/bind.idx")
+                done < "$tmp/bind.groups"
             else
                 printf '\nno binding.txt in this run dir\n'
             fi
@@ -628,17 +715,17 @@ collect_one() {
         ((nperf)) || printf 'no compute or io run dirs\n'
     } > "$raw" 2> "$tmp/report.err"
 
+    # A failure inside $(...) or <(...) does not stop the shell, but it is
+    # in $tmp/failures: treat the report as incomplete (see on_exit).
+    [[ ! -s $tmp/failures ]] || exit 1
+
     # Redact, write the report.
-    local report=$outdir/report-$id.txt nred
-    nred=$(grep -oE "$redact_re" "$raw" | wc -l || true)
-    { redact < "$raw"
-      if [[ -s $tmp/report.err ]]; then
-          printf '\n\n==== Collector messages ====\n'
-          redact < "$tmp/report.err"
-      fi
-      printf '\n\n==== Redaction ====\n'
-      printf 'runs of 64+ hex characters replaced with <REDACTED-HEX>: %d in this report\n' "$nred"
-    } > "$report"
+    local nred  # set by write_report
+    write_report
+    phase=tarball
+    if [[ -s $tmp/report.err ]]; then
+        warn "$id: the report commands wrote to stderr; see \"Collector messages\" in the report"
+    fi
 
     # Tarball: report, .out, run dirs without *.dat, binaries, or big files.
     local stage_dir=$tmp/report-$id tred=0
@@ -671,13 +758,14 @@ collect_one() {
         while [[ -e $stage_dir/runs/$tdir ]]; do tdir=${d##*/}@$n; n=$((n + 1)); done
         mkdir -p -- "$stage_dir/runs/$tdir"
         printf 'runs/%s = %s\n' "$tdir" "$d" >> "$tmp/mhead.dirs"
+        find "$d" -type f -print0 | sort -z > "$tmp/files"
         while IFS= read -r -d '' src; do
             rel=${src#"$d"/}
             case $src in
                 *.dat) printf 'excluded (data): %s (%s bytes)\n' "$src" "$(fsize "$src")" >> "$stage_dir/MANIFEST.txt"; continue ;;
             esac
             copy_redacted "$src" "$stage_dir/runs/$tdir/$rel"
-        done < <(find "$d" -type f -print0 | sort -z)
+        done < "$tmp/files"
     done
     {
         printf 'report-%s.tar.gz, made by collect.sh at %s\n' "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -694,6 +782,8 @@ collect_one() {
         "$id" "$(sed -n 's/^OVERALL: //p' "$report")" "${#dirs[@]}" "$nred" "$tred"
     printf '  report:  %s\n' "$report"
     printf '  tarball: %s (%s bytes)\n' "$tarball" "$(fsize "$tarball")"
+    [[ ! -s $tmp/failures ]] || exit 1
+    phase=
 }
 
 if ((${#ids[@]} == 0)); then

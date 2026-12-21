@@ -213,9 +213,22 @@ here. Raw results are archived separately and indexed in
     treats a `CANCELLED` step as expected in the abort check only. It
     still flags `CANCELLED` in other cases, and OOM or TIMEOUT
     everywhere. Verified by replaying the job's sacct rows.
-  - **Open:** `collect.sh` exits 1 silently, with no report and nothing
-    on stderr, when its reconciliation awk errors. A Worker found this
-    while making the abort-check fix.
+  - **Fixed (commit after `042734a`):** `collect.sh` used to exit 1
+    silently, with no report and nothing on stderr, when its
+    reconciliation awk errored. A Worker found this while making the
+    abort-check fix. Root cause: the EXIT trap ran while the report
+    group's `2> report.err` redirection was still active. The trap wrote
+    its own error messages into that file and then deleted it with the
+    temp dir. Separately, failures inside `$(...)` arguments and
+    `<(...)` were ignored, which could leave a report showing PASS with
+    empty fields. Now an `ERR` trap (`set -E`, `inherit_errexit`, which
+    needs bash 4.4 or later) records the failing line and call chain.
+    The real stderr is restored before the exit handler prints anything,
+    a partial report marked INCOMPLETE is written, and the script exits
+    non-zero. Process substitutions were replaced with temp files.
+    Supervisor check: an injected awk error gave rc=1, the line and awk
+    message on stderr, and an INCOMPLETE report. A normal collect still
+    gave PASS, 0 flagged steps, and empty stderr.
   - Step `MaxRSS` reads 0 for these short steps, so it is not useful for
     memory checks at this scale.
   - The collector and setup ran at `eb804ff`, before the pipefail fix
